@@ -14,8 +14,21 @@ packages:
     - unzip
     - tmux
     - mosh
+    - gh
+    # Rootless Docker requirements for the agent user
+    - uidmap
+    - dbus-user-session
+    - slirp4netns
+    # Common build/runtime deps so the unprivileged agent rarely needs root
+    - build-essential
+    - python3-venv
+    - python3-pip
+    - sqlite3
+    # Orca's headless runtime spawns its own Xvfb for the Electron process
+    - xvfb
 
 users:
+    # Admin: sudo + rootful Docker (cloudflared stack)
     - name: deploy
       groups: docker
       shell: /bin/bash
@@ -23,6 +36,23 @@ users:
       lock_passwd: true
       ssh_authorized_keys:
           - ${ssh_public_key}
+
+    # Agent: no sudo, no docker group. Runs Claude Code and a rootless
+    # Docker daemon. uid pinned so the rootless socket path is deterministic.
+    - name: agent
+      uid: 1001
+      shell: /bin/bash
+      lock_passwd: true
+      ssh_authorized_keys:
+          - ${ssh_public_key}
+
+%{ if ssh_host_key != "" ~}
+# The same host key on every rebuild, so clients do not see a changed host.
+ssh_keys:
+    ed25519_private: |
+        ${indent(8, trimspace(ssh_host_key))}
+    ed25519_public: ${ssh_host_key_public}
+%{ endif ~}
 
 write_files:
     - path: /etc/wireguard/wg0.conf
@@ -36,6 +66,13 @@ write_files:
           [Peer]
           PublicKey = ${wg_client_public_key}
           AllowedIPs = ${wg_client_allowed_ip}
+%{ for device, peer in wg_peers ~}
+
+          # ${device}
+          [Peer]
+          PublicKey = ${peer.public_key}
+          AllowedIPs = ${peer.allowed_ip}
+%{ endfor ~}
 
     - path: /etc/fail2ban/jail.local
       content: |
@@ -57,7 +94,7 @@ write_files:
           PasswordAuthentication no
           PubkeyAuthentication yes
           X11Forwarding no
-          AllowTcpForwarding no
+          AllowTcpForwarding local
           MaxAuthTries 3
           ListenAddress ${split("/", wg_server_address)[0]}
 
@@ -85,45 +122,90 @@ write_files:
       content: |
           net.ipv4.ip_forward = 1
 
+    - path: /etc/docker/daemon.json
+      content: |
+          {
+            "features": {
+              "containerd-snapshotter": false
+            }
+          }
+
     # Telegram bot token for Claude plugin
-    - path: /home/deploy/.claude/channels/telegram/.env
+    - path: /home/agent/.claude/channels/telegram/.env
       permissions: "0600"
       content: |
           TELEGRAM_BOT_TOKEN=${telegram_bot_token}
 
-    # Pre-accept the folder-trust dialog for /home/deploy so Claude Code
+    # Pre-accept the folder-trust dialog for /home/agent so Claude Code
     # doesn't block on the "trust this folder" prompt at first run.
     # Claude merges this with its own state on startup.
-    - path: /home/deploy/.claude.json
+    - path: /home/agent/.claude.json
       permissions: "0600"
       content: |
           {
             "projects": {
-              "/home/deploy": {
+              "/home/agent": {
                 "hasTrustDialogAccepted": true
               }
             }
           }
 
-    # Systemd service for Claude with Telegram channel
+    # Systemd service for Claude with Telegram channel. Runs as the
+    # unprivileged agent user; user@1001.service provides the rootless
+    # Docker socket referenced by DOCKER_HOST.
     - path: /etc/systemd/system/claude.service
       content: |
           [Unit]
           Description=Claude Code with Telegram channel
-          After=network-online.target
-          Wants=network-online.target
+          After=network-online.target user@1001.service
+          Wants=network-online.target user@1001.service
 
           [Service]
           Type=forking
-          User=deploy
-          Group=deploy
-          WorkingDirectory=/home/deploy
-          ExecStart=/usr/bin/tmux new-session -d -s claude "/home/deploy/.local/bin/claude --dangerously-skip-permissions --channels plugin:telegram@claude-plugins-official"
+          User=agent
+          Group=agent
+          WorkingDirectory=/home/agent
+          ExecStart=/usr/bin/tmux new-session -d -s claude "/home/agent/.local/bin/claude --continue --dangerously-skip-permissions --debug --channels plugin:telegram@claude-plugins-official"
           ExecStop=/usr/bin/tmux kill-session -t claude
           Restart=on-failure
           RestartSec=10
-          Environment=HOME=/home/deploy
-          Environment=PATH=/home/deploy/.local/bin:/home/deploy/.bun/bin:/usr/local/bin:/usr/bin:/bin
+          Environment=HOME=/home/agent
+          Environment=PATH=/home/agent/.local/bin:/home/agent/.bun/bin:/usr/local/bin:/usr/bin:/bin
+          Environment=DOCKER_HOST=unix:///run/user/1001/docker.sock
+
+          [Install]
+          WantedBy=multi-user.target
+
+    # Orca headless runtime: lets Orca mobile/desktop clients pair to this
+    # server over WireGuard. Runs as the unprivileged agent user; Orca spawns
+    # its own Xvfb for the Electron process.
+    - path: /etc/systemd/system/orca-serve.service
+      content: |
+          [Unit]
+          Description=Orca headless runtime server (mobile pairing over WireGuard)
+          Documentation=https://www.onorca.dev/docs/remote-servers
+          After=network-online.target wg-quick@wg0.service user@1001.service
+          Wants=network-online.target user@1001.service
+          # Don't hammer if it crash-loops (e.g. port already bound)
+          StartLimitIntervalSec=300
+          StartLimitBurst=5
+
+          [Service]
+          Type=simple
+          User=agent
+          Group=agent
+          # Bind pairing to the WireGuard address so only VPN peers can reach it.
+          # 6768/tcp is allowed on wg0 in ufw. The mobile pairing code is
+          # deterministic (derived from ~/.config/orca/orca-e2ee-keypair.json),
+          # so it stays constant across restarts.
+          ExecStart=/opt/Orca/resources/bin/orca-ide serve --port 6768 --pairing-address 10.0.0.1 --mobile-pairing
+          Environment=HOME=/home/agent
+          Environment=PATH=/home/agent/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          Environment=DOCKER_HOST=unix:///run/user/1001/docker.sock
+          Restart=always
+          RestartSec=5
+          KillSignal=SIGTERM
+          TimeoutStopSec=20
 
           [Install]
           WantedBy=multi-user.target
@@ -147,6 +229,10 @@ runcmd:
     - ufw allow 51820/udp
     - ufw allow in on wg0 to any port 22 proto tcp
     - ufw allow in on wg0 to any port 60000:61000 proto udp
+    # Orca headless runtime (mobile/desktop pairing, VPN only)
+    - ufw allow in on wg0 to any port 6768 proto tcp
+    # Relay traffic between WireGuard peers (device ↔ device via server)
+    - ufw route allow in on wg0 out on wg0
     - ufw --force enable
 
     # Install Docker via official script
@@ -162,28 +248,47 @@ runcmd:
     # Install docker compose plugin
     - apt-get install -y docker-compose-plugin
 
-    # Fix ownership of deploy home (must happen before deploy user installs)
+    # Fix ownership of home dirs (must happen before user-level installs;
+    # write_files runs before users are created, so files land root-owned)
     - chown -R deploy:deploy /home/deploy
+    - chown -R agent:agent /home/agent
 
-    # Install Claude Code (native installer, auto-updates)
-    - su - deploy -c "curl -fsSL https://claude.ai/install.sh | bash"
-    # Install nvm, Node.js 22 and npm as deploy user
-    - su - deploy -c "curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash"
-    - su - deploy -c "source ~/.nvm/nvm.sh && nvm install 22"
+    # Install Claude Code (native installer, auto-updates) as the agent user
+    - su - agent -c "curl -fsSL https://claude.ai/install.sh | bash"
+    # Install nvm, Node.js 22 and npm as the agent user
+    - su - agent -c "curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash"
+    - su - agent -c "source ~/.nvm/nvm.sh && nvm install 22"
 
-    # Install Bun as deploy user (required for Telegram plugin)
-    - su - deploy -c "curl -fsSL https://bun.sh/install | bash"
-    - ln -sf /home/deploy/.bun/bin/bun /usr/local/bin/bun
+    # Install Bun as the agent user (required for Telegram plugin)
+    - su - agent -c "curl -fsSL https://bun.sh/install | bash"
+    - ln -sf /home/agent/.bun/bin/bun /usr/local/bin/bun
 
-    # Ensure PATH includes claude, bun, and nvm for interactive shells
-    - su - deploy -c "echo 'export PATH=\"\$HOME/.local/bin:\$HOME/.bun/bin:\$PATH\"' >> ~/.bashrc"
+    # Ensure PATH and rootless Docker socket for interactive shells
+    - su - agent -c "echo 'export PATH=\"\$HOME/.local/bin:\$HOME/.bun/bin:\$PATH\"' >> ~/.bashrc"
+    - su - agent -c "echo 'export DOCKER_HOST=unix:///run/user/1001/docker.sock' >> ~/.bashrc"
+
+    # Rootless Docker for the agent user: daemon and containers run in a
+    # user namespace, no docker group membership. deploy keeps the rootful
+    # daemon for the cloudflared stack.
+    - grep -q '^agent:' /etc/subuid || usermod --add-subuids 300000-365535 --add-subgids 300000-365535 agent
+    - loginctl enable-linger agent
+    - bash -c 'for i in $(seq 1 30); do [ -S /run/user/1001/bus ] && break; sleep 1; done'
+    - sudo -iu agent env XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus dockerd-rootless-setuptool.sh install
+    - sudo -iu agent env XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus systemctl --user enable docker
 
     # Fix ownership again after installs
     - chown -R deploy:deploy /home/deploy
+    - chown -R agent:agent /home/agent
 
     - systemctl daemon-reload
     # Enable Claude Telegram service (start manually after OAuth login)
     - systemctl enable claude.service
+
+    # Install Orca (headless runtime for mobile/desktop pairing) from the
+    # latest GitHub release .deb, then start the serve unit.
+    - bash -c "curl -fsSL https://api.github.com/repos/stablyai/orca/releases/latest | jq -r '.assets[].browser_download_url' | grep \"_$(dpkg --print-architecture)\\.deb\" | head -1 | xargs curl -fsSL -o /tmp/orca-ide.deb"
+    - apt-get install -y /tmp/orca-ide.deb
+    - systemctl enable --now orca-serve.service
 
     # Start fail2ban
     - systemctl enable fail2ban

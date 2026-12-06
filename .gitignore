@@ -10,4 +10,6 @@ override.tf.json
 *_override.tf
 *_override.tf.json
 wg-client.conf
+keys/
 *.key
+private/
