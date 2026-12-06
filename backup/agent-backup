@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Backs up the state of this server that cloud-init cannot recreate: home
+# directories, Docker volumes, Postgres databases, and hand-made system config.
+# Reads the restic repository and its credentials from the environment, which
+# agent-backup.service loads from /etc/agent-backup.env.
+set -euo pipefail
+
+export RESTIC_CACHE_DIR=/var/cache/restic
+
+# A dump of a running database is consistent; a copy of its data files is not.
+# --stdin-from-command fails the snapshot when the dump fails.
+for container in $(docker ps --format '{{.Names}} {{.Image}}' | awk '$2 ~ /postgres|pgvector/ {print $1}'); do
+  # shellcheck disable=SC2016 # $POSTGRES_USER expands inside the container.
+  restic backup --tag postgres --stdin-filename "postgres/${container}.sql" \
+    --stdin-from-command -- docker exec "$container" sh -c 'pg_dumpall -U "$POSTGRES_USER"'
+done
+
+docker_volumes="$(docker info -f '{{.DockerRootDir}}')/volumes"
+paths=(/home /etc/wireguard /etc/systemd/system /var/spool/cron/crontabs "$docker_volumes")
+
+# Left out: caches and installed packages that the tools download again, image
+# layers of rootless Docker, the Postgres data files (dumped above), and the
+# monitoring stack's metrics and logs, which are not worth their size.
+restic backup --tag files --exclude-caches \
+  --exclude '/home/*/.cache' \
+  --exclude '/home/*/.npm' \
+  --exclude '/home/*/.nvm' \
+  --exclude '/home/*/.bun/install/cache' \
+  --exclude '/home/*/go/pkg/mod' \
+  --exclude 'node_modules' \
+  --exclude '/home/*/.local/share/docker/overlay2' \
+  --exclude '/home/*/.local/share/docker/image' \
+  --exclude '/home/*/.local/share/docker/buildkit' \
+  --exclude "$docker_volumes/*pgdata*" \
+  --exclude "$docker_volumes/monitoring-stack_*" \
+  "${paths[@]}"
+
+restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune

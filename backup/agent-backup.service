@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up server state to the restic repository in R2
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/agent-backup.env
+ExecStart=/usr/local/sbin/agent-backup
+Nice=10
+IOSchedulingClass=idle
