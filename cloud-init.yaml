@@ -266,6 +266,7 @@ runcmd:
     # Ensure PATH and rootless Docker socket for interactive shells
     - su - agent -c "echo 'export PATH=\"\$HOME/.local/bin:\$HOME/.bun/bin:\$PATH\"' >> ~/.bashrc"
     - su - agent -c "echo 'export DOCKER_HOST=unix:///run/user/1001/docker.sock' >> ~/.bashrc"
+    - su - agent -c "echo '[ -f ~/.bashrc ] && . ~/.bashrc' >> ~/.profile"
 
     # Rootless Docker for the agent user: daemon and containers run in a
     # user namespace, no docker group membership. deploy keeps the rootful
